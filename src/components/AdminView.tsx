@@ -769,6 +769,18 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   </div>
                 </div>
 
+                {(weeklyParsed.summary.dirMasPorTiCount ?? 0) > 0 && (
+                  <div className="px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
+                    <span>
+                      <strong>Más por Ti detectado (C/G/R):</strong>{' '}
+                      {fmtNum(weeklyParsed.summary.dirMasPorTiCount)} registros con dato se anexarán al histórico en Google Sheets.
+                    </span>
+                    <span className="font-bold tabular-nums">
+                      Com. Más por Ti: {fmtMoneyCompact(weeklyParsed.summary.dirMasPorTiComision)}
+                    </span>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200">
                   <div className="flex items-center gap-4 text-xs">
                     <label className="inline-flex items-center gap-1.5 cursor-pointer">

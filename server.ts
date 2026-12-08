@@ -1075,6 +1075,23 @@ async function loadRawSpreadsheet(accessToken: string, spreadsheetId: string) {
         retencion_caja_ahorro: num(r.retencion_caja_ahorro),
         retroactivos_otros_apoyos: num(r.retroactivos_otros_apoyos),
         total_a_cobrar: num(r.total_a_cobrar),
+        cobranza_mas_por_ti: nullableNum(
+          r.cobranza_mas_por_ti ?? r['$_cobranza_mas_por_ti'] ?? r.cobranza_mas_x_ti
+        ),
+        pct_comision_mas_por_ti: nullableNum(
+          r.pct_comision_mas_por_ti ??
+            r['%_comision_cobranza_mas_por_ti'] ??
+            r.pct_comision_cobranza_mas_por_ti ??
+            r['%_comision_mas_por_ti'] ??
+            r['%_comision_cobranza_mas_por']
+        ),
+        comision_cobranza_mas_por_ti: nullableNum(
+          r.comision_cobranza_mas_por_ti ??
+            r['$_comision_cobranza_mas_por_ti'] ??
+            r['$_comision_mas_por_ti'] ??
+            r.comision_mas_por_ti ??
+            r['$_comision_cobranza_mas_por']
+        ),
       };
     });
 
@@ -2036,6 +2053,21 @@ function mapAppsScriptPayloadToPortal(
         retencion_caja_ahorro: num(r.retencion_caja_ahorro),
         retroactivos_otros_apoyos: num(r.retroactivos_otros_apoyos),
         total_a_cobrar: num(r.total_a_cobrar),
+        cobranza_mas_por_ti: nullableNum(
+          r.cobranza_mas_por_ti ?? r['$_cobranza_mas_por_ti'] ?? r.cobranza_mas_x_ti
+        ),
+        pct_comision_mas_por_ti: nullableNum(
+          r.pct_comision_mas_por_ti ??
+            r['%_comision_cobranza_mas_por_ti'] ??
+            r.pct_comision_cobranza_mas_por_ti ??
+            r['%_comision_mas_por_ti']
+        ),
+        comision_cobranza_mas_por_ti: nullableNum(
+          r.comision_cobranza_mas_por_ti ??
+            r['$_comision_cobranza_mas_por_ti'] ??
+            r['$_comision_mas_por_ti'] ??
+            r.comision_mas_por_ti
+        ),
       };
     }
   );

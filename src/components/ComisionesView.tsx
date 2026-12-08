@@ -113,6 +113,9 @@ export const ComisionesView: React.FC<ComisionesViewProps> = ({
   const [dirRoleFilter, setDirRoleFilter] = useState<
     'ALL' | 'regional' | 'gerente' | 'coordinador'
   >('ALL');
+  const [masPorTiRole, setMasPorTiRole] = useState<
+    'ALL' | 'regional' | 'gerente' | 'coordinador'
+  >('ALL');
   const [showCharts, setShowCharts] = useState(true);
   const [search, setSearch] = useState('');
   const [sortCol, setSortCol] = useState<'nombre' | 'normalidad' | 'comision' | 'total'>(
@@ -121,6 +124,7 @@ export const ComisionesView: React.FC<ComisionesViewProps> = ({
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [page, setPage] = useState(1);
   const pageSize = 40;
+  const canSeeMasPorTiKpi = role !== 'ejecutivo';
 
   const corteSet = useMemo(
     () => new Set(filters.selectedCortes),
@@ -210,6 +214,35 @@ export const ComisionesView: React.FC<ComisionesViewProps> = ({
     });
     const historyValues = recentHistory.map((r) => r.total_a_cobrar);
 
+    const cobMasRows = activeRows.filter(
+      (r) => r.cobranza_mas_por_ti !== null && r.cobranza_mas_por_ti !== undefined
+    );
+    const comMasRows = activeRows.filter(
+      (r) =>
+        r.comision_cobranza_mas_por_ti !== null &&
+        r.comision_cobranza_mas_por_ti !== undefined
+    );
+    const pctMasRows = activeRows.filter(
+      (r) =>
+        r.pct_comision_mas_por_ti !== null && r.pct_comision_mas_por_ti !== undefined
+    );
+    const cobranzaMasPorTi = cobMasRows.length
+      ? cobMasRows.reduce((a, r) => a + num(r.cobranza_mas_por_ti), 0)
+      : null;
+    const comisionMasPorTi = comMasRows.length
+      ? comMasRows.reduce((a, r) => a + num(r.comision_cobranza_mas_por_ti), 0)
+      : null;
+    let pctComisionMasPorTi: number | null = null;
+    if (pctMasRows.length === 1) {
+      pctComisionMasPorTi = num(pctMasRows[0].pct_comision_mas_por_ti);
+    } else if (cobranzaMasPorTi && cobranzaMasPorTi > 0 && comisionMasPorTi !== null) {
+      pctComisionMasPorTi = comisionMasPorTi / cobranzaMasPorTi;
+    } else if (pctMasRows.length > 0) {
+      pctComisionMasPorTi =
+        pctMasRows.reduce((a, r) => a + num(r.pct_comision_mas_por_ti), 0) /
+        pctMasRows.length;
+    }
+
     return {
       rolPersona: targetRole,
       empleado: latest.empleado,
@@ -219,6 +252,9 @@ export const ComisionesView: React.FC<ComisionesViewProps> = ({
       comisionCobranza: sum('comision_cobranza'),
       comisionProd: sum('comision_productividad'),
       apoyoFamiliar: sum('apoyo_familiar'),
+      cobranzaMasPorTi,
+      pctComisionMasPorTi,
+      comisionMasPorTi,
       modeloTradicional: sum('comision_modelo_tradicional'),
       apoyoEconomico: sum('apoyo_economico'),
       bonoMensual: sum('bono_mensual'),
@@ -564,6 +600,120 @@ export const ComisionesView: React.FC<ComisionesViewProps> = ({
     };
   }, [dirRowsAgg]);
 
+  const masPorTiSummary = useMemo(() => {
+    const summarizeBucket = (rows: DirectorioRow[]) => {
+      const cobRows = rows.filter(
+        (r) => r.cobranza_mas_por_ti !== null && r.cobranza_mas_por_ti !== undefined
+      );
+      const comRows = rows.filter(
+        (r) =>
+          r.comision_cobranza_mas_por_ti !== null &&
+          r.comision_cobranza_mas_por_ti !== undefined
+      );
+      const pctRows = rows.filter(
+        (r) => r.pct_comision_mas_por_ti !== null && r.pct_comision_mas_por_ti !== undefined
+      );
+      const dataRows = rows.filter(
+        (r) =>
+          r.cobranza_mas_por_ti != null ||
+          r.pct_comision_mas_por_ti != null ||
+          r.comision_cobranza_mas_por_ti != null
+      );
+      const cobranza = cobRows.length
+        ? cobRows.reduce((s, r) => s + num(r.cobranza_mas_por_ti), 0)
+        : null;
+      const comision = comRows.length
+        ? comRows.reduce((s, r) => s + num(r.comision_cobranza_mas_por_ti), 0)
+        : null;
+      let pct: number | null = null;
+      if (pctRows.length === 1) {
+        pct = num(pctRows[0].pct_comision_mas_por_ti);
+      } else if (cobranza && cobranza > 0 && comision !== null) {
+        pct = comision / cobranza;
+      } else if (pctRows.length > 0) {
+        pct =
+          pctRows.reduce((s, r) => s + num(r.pct_comision_mas_por_ti), 0) / pctRows.length;
+      }
+      return {
+        totalRows: rows.length,
+        withDataCount: dataRows.length,
+        cobranza,
+        pct,
+        comision,
+      };
+    };
+
+    const byRole = {
+      regional: summarizeBucket(dirRowsAgg.filter((r) => r.rol_persona === 'regional')),
+      gerente: summarizeBucket(dirRowsAgg.filter((r) => r.rol_persona === 'gerente')),
+      coordinador: summarizeBucket(dirRowsAgg.filter((r) => r.rol_persona === 'coordinador')),
+    };
+
+    const availableRoles = (['regional', 'gerente', 'coordinador'] as const).filter(
+      (rk) => byRole[rk].totalRows > 0
+    );
+
+    const effectiveRole =
+      masPorTiRole !== 'ALL' && availableRoles.includes(masPorTiRole)
+        ? masPorTiRole
+        : availableRoles.length === 1
+          ? availableRoles[0]
+          : 'ALL';
+
+    let headlineCobranza: number | null = null;
+    let headlineCobranzaLabel = 'Cobranza Más por Ti';
+    let headlinePct: number | null = null;
+    let headlineComision: number | null = null;
+    let activeWithData = 0;
+    let activeTotal = 0;
+
+    if (effectiveRole !== 'ALL') {
+      const b = byRole[effectiveRole];
+      headlineCobranza = b.cobranza;
+      headlinePct = b.pct;
+      headlineComision = b.comision;
+      activeWithData = b.withDataCount;
+      activeTotal = b.totalRows;
+    } else {
+      // Avoid triple-counting Cobranza portfolio across hierarchy levels; pick highest visible base with data
+      const baseLevel =
+        (byRole.regional.withDataCount > 0 ? 'regional' : null) ||
+        (byRole.gerente.withDataCount > 0 ? 'gerente' : null) ||
+        (byRole.coordinador.withDataCount > 0 ? 'coordinador' : null);
+      if (baseLevel) {
+        headlineCobranza = byRole[baseLevel].cobranza;
+        headlineCobranzaLabel = `Cobranza Más por Ti (${ROLE_LABELS[baseLevel]})`;
+      }
+      const allBucket = summarizeBucket(dirRowsAgg);
+      headlineComision = allBucket.comision;
+      activeWithData = allBucket.withDataCount;
+      activeTotal = allBucket.totalRows;
+      if (baseLevel && byRole[baseLevel].pct !== null) {
+        headlinePct = byRole[baseLevel].pct;
+      } else {
+        headlinePct = allBucket.pct;
+      }
+    }
+
+    const hasAnyData =
+      byRole.regional.withDataCount > 0 ||
+      byRole.gerente.withDataCount > 0 ||
+      byRole.coordinador.withDataCount > 0;
+
+    return {
+      byRole,
+      availableRoles,
+      effectiveRole,
+      headlineCobranza,
+      headlineCobranzaLabel,
+      headlinePct,
+      headlineComision,
+      activeWithData,
+      activeTotal,
+      hasAnyData,
+    };
+  }, [dirRowsAgg, masPorTiRole]);
+
   const sortedEjTable = useMemo(() => {
     const q = search.trim().toLowerCase();
     const filtered = aggEjRows.filter((r) => {
@@ -702,6 +852,36 @@ export const ComisionesView: React.FC<ComisionesViewProps> = ({
                 value={nivelDetalle.comisionProd}
               />
               <StatRow label="Apoyo Familiar" value={nivelDetalle.apoyoFamiliar} />
+              {(nivelDetalle.cobranzaMasPorTi !== null ||
+                nivelDetalle.pctComisionMasPorTi !== null ||
+                nivelDetalle.comisionMasPorTi !== null) && (
+                <>
+                  <div className="flex items-center justify-between py-1.5 text-xs border-b border-slate-100">
+                    <span className="text-slate-600">Cobranza Más por Ti</span>
+                    <span className="tabular-nums font-medium text-slate-800">
+                      {nivelDetalle.cobranzaMasPorTi !== null
+                        ? fmtMoneyCompact(nivelDetalle.cobranzaMasPorTi)
+                        : '—'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between py-1.5 text-xs border-b border-slate-100">
+                    <span className="text-slate-600">% Com. Más por Ti</span>
+                    <span className="tabular-nums font-medium text-blue-700">
+                      {nivelDetalle.pctComisionMasPorTi !== null
+                        ? fmtPct(nivelDetalle.pctComisionMasPorTi)
+                        : '—'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between py-1.5 text-xs">
+                    <span className="font-semibold text-slate-800">$ Com. Más por Ti</span>
+                    <span className="tabular-nums font-bold text-emerald-700">
+                      {nivelDetalle.comisionMasPorTi !== null
+                        ? fmtMoneyCompact(nivelDetalle.comisionMasPorTi)
+                        : '—'}
+                    </span>
+                  </div>
+                </>
+              )}
             </div>
 
             <div className="bg-white border border-slate-200 rounded-lg p-3">
@@ -847,6 +1027,140 @@ export const ComisionesView: React.FC<ComisionesViewProps> = ({
               Clic para ver detalle de coordinadores en Directorio
             </p>
           </button>
+        </div>
+      )}
+
+      {/* KPI Cobranza y Comisión Más por Ti (Coordinador / Gerente / Regional / Directivo / Admin) */}
+      {canSeeMasPorTiKpi && dirRowsAgg.length > 0 && (
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-lg bg-amber-50 flex items-center justify-center shrink-0">
+                <CashCollectionIcon className="w-6 h-6" />
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Cobranza y Comisión Más por Ti
+                  </h3>
+                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                    Coordinador · Gerente · Regional
+                  </span>
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {periodSubtitle} ·{' '}
+                  {masPorTiSummary.hasAnyData
+                    ? `${fmtNum(masPorTiSummary.activeWithData)} de ${fmtNum(masPorTiSummary.activeTotal)} colaboradores con registro`
+                    : 'Sin datos capturados en este corte (disponible desde Semana 48)'}
+                </p>
+              </div>
+            </div>
+
+            {masPorTiSummary.availableRoles.length > 1 && (
+              <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => setMasPorTiRole('ALL')}
+                  className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors ${
+                    masPorTiRole === 'ALL'
+                      ? 'bg-slate-900 text-white'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Todos
+                </button>
+                {masPorTiSummary.availableRoles.map((rk) => (
+                  <button
+                    key={rk}
+                    type="button"
+                    onClick={() => setMasPorTiRole(rk)}
+                    className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors ${
+                      masPorTiRole === rk
+                        ? 'bg-slate-900 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {ROLE_LABELS[rk]}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 tabular-nums">
+            <div className="rounded-lg border border-slate-200 bg-slate-50/60 p-4">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                {masPorTiSummary.headlineCobranzaLabel}
+              </p>
+              <p className="text-2xl font-bold text-slate-900 mt-1">
+                {masPorTiSummary.headlineCobranza !== null
+                  ? fmtMoney(masPorTiSummary.headlineCobranza)
+                  : '—'}
+              </p>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-slate-50/60 p-4">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                % Comisión Cobranza Más por Ti
+              </p>
+              <p className="text-2xl font-bold text-blue-700 mt-1">
+                {masPorTiSummary.headlinePct !== null
+                  ? fmtPct(masPorTiSummary.headlinePct)
+                  : '—'}
+              </p>
+            </div>
+
+            <div className="rounded-lg border border-emerald-200 bg-emerald-50/50 p-4">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-800">
+                $ Comisión Cobranza Más por Ti
+              </p>
+              <p className="text-2xl font-bold text-emerald-700 mt-1">
+                {masPorTiSummary.headlineComision !== null
+                  ? fmtMoney(masPorTiSummary.headlineComision)
+                  : '—'}
+              </p>
+            </div>
+          </div>
+
+          {masPorTiSummary.availableRoles.length > 1 && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1 border-t border-slate-100 text-xs tabular-nums">
+              {masPorTiSummary.availableRoles.map((rk) => {
+                const b = masPorTiSummary.byRole[rk];
+                return (
+                  <button
+                    key={rk}
+                    type="button"
+                    onClick={() => {
+                      setTableMode('directorio');
+                      setDirRoleFilter(rk);
+                    }}
+                    className="text-left rounded-lg border border-slate-200 hover:border-blue-300 px-3 py-2.5 bg-white transition-colors"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-700">{ROLE_LABELS[rk]}</span>
+                      <span className="text-[11px] text-slate-500">
+                        {b.withDataCount}/{b.totalRows} c/dato
+                      </span>
+                    </div>
+                    <div className="mt-1.5 flex items-baseline justify-between gap-2">
+                      <span className="text-slate-600">
+                        Cob:{' '}
+                        <strong className="text-slate-900">
+                          {b.cobranza !== null ? fmtMoneyCompact(b.cobranza) : '—'}
+                        </strong>
+                      </span>
+                      <span className="text-blue-700 font-semibold">
+                        {b.pct !== null ? fmtPct(b.pct) : '—'}
+                      </span>
+                      <span className="text-emerald-700 font-bold">
+                        {b.comision !== null ? fmtMoneyCompact(b.comision) : '—'}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
@@ -1442,6 +1756,9 @@ export const ComisionesView: React.FC<ComisionesViewProps> = ({
                   <th className="py-2.5 px-3 text-right">Normalidad</th>
                   <th className="py-2.5 px-3 text-right">Productividad</th>
                   <th className="py-2.5 px-3 text-right">Com. Cobranza</th>
+                  <th className="py-2.5 px-3 text-right">Cob. Más por Ti</th>
+                  <th className="py-2.5 px-3 text-right">% Más por Ti</th>
+                  <th className="py-2.5 px-3 text-right">$ Más por Ti</th>
                   <th className="py-2.5 px-3 text-right">Incentivo Final</th>
                   <th className="py-2.5 px-3 text-right">Total a Cobrar</th>
                   {onSelectStaff && <th className="py-2.5 px-3 text-right">Detalle</th>}
@@ -1482,6 +1799,21 @@ export const ComisionesView: React.FC<ComisionesViewProps> = ({
                     <td className="py-2.5 px-3 text-right tabular-nums text-slate-700">
                       {fmtMoneyCompact(r.comision_cobranza)}
                     </td>
+                    <td className="py-2.5 px-3 text-right tabular-nums text-slate-700">
+                      {r.cobranza_mas_por_ti != null
+                        ? fmtMoneyCompact(r.cobranza_mas_por_ti)
+                        : '—'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right tabular-nums text-blue-700">
+                      {r.pct_comision_mas_por_ti != null
+                        ? fmtPct(r.pct_comision_mas_por_ti)
+                        : '—'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right tabular-nums font-medium text-emerald-700">
+                      {r.comision_cobranza_mas_por_ti != null
+                        ? fmtMoneyCompact(r.comision_cobranza_mas_por_ti)
+                        : '—'}
+                    </td>
                     <td className="py-2.5 px-3 text-right tabular-nums font-semibold text-slate-900">
                       {fmtMoneyCompact(r.incentivo_final)}
                     </td>
@@ -1504,7 +1836,7 @@ export const ComisionesView: React.FC<ComisionesViewProps> = ({
                 {filteredDirRows.length === 0 && (
                   <tr>
                     <td
-                      colSpan={onSelectStaff ? 9 : 8}
+                      colSpan={onSelectStaff ? 12 : 11}
                       className="py-10 text-center text-xs text-slate-500"
                     >
                       Sin registros en el directorio para los filtros seleccionados.

@@ -152,6 +152,9 @@ export interface DirectorioRow {
   retencion_caja_ahorro: number;
   retroactivos_otros_apoyos: number;
   total_a_cobrar: number;
+  cobranza_mas_por_ti?: number | null;
+  pct_comision_mas_por_ti?: number | null;
+  comision_cobranza_mas_por_ti?: number | null;
 }
 
 export interface DailyRow {

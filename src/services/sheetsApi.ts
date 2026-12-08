@@ -598,6 +598,21 @@ async function appsScriptPortalFallback(params: {
       retencion_caja_ahorro: num(r.retencion_caja_ahorro),
       retroactivos_otros_apoyos: num(r.retroactivos_otros_apoyos),
       total_a_cobrar: num(r.total_a_cobrar),
+      cobranza_mas_por_ti: nullableNum(
+        r.cobranza_mas_por_ti ?? r.$_cobranza_mas_por_ti ?? r.cobranza_mas_x_ti
+      ),
+      pct_comision_mas_por_ti: nullableNum(
+        r.pct_comision_mas_por_ti ??
+          r['%_comision_cobranza_mas_por_ti'] ??
+          r.pct_comision_cobranza_mas_por_ti ??
+          r['%_comision_mas_por_ti']
+      ),
+      comision_cobranza_mas_por_ti: nullableNum(
+        r.comision_cobranza_mas_por_ti ??
+          r['$_comision_cobranza_mas_por_ti'] ??
+          r['$_comision_mas_por_ti'] ??
+          r.comision_mas_por_ti
+      ),
     };
   });
 
@@ -1652,6 +1667,23 @@ export async function loadPortalData(
         retencion_caja_ahorro: num(r.retencion_caja_ahorro),
         retroactivos_otros_apoyos: num(r.retroactivos_otros_apoyos),
         total_a_cobrar: num(r.total_a_cobrar),
+        cobranza_mas_por_ti: nullableNum(
+          r.cobranza_mas_por_ti ?? r['$_cobranza_mas_por_ti'] ?? r.cobranza_mas_x_ti
+        ),
+        pct_comision_mas_por_ti: nullableNum(
+          r.pct_comision_mas_por_ti ??
+            r['%_comision_cobranza_mas_por_ti'] ??
+            r.pct_comision_cobranza_mas_por_ti ??
+            r['%_comision_mas_por_ti'] ??
+            r['%_comision_cobranza_mas_por']
+        ),
+        comision_cobranza_mas_por_ti: nullableNum(
+          r.comision_cobranza_mas_por_ti ??
+            r['$_comision_cobranza_mas_por_ti'] ??
+            r['$_comision_mas_por_ti'] ??
+            r.comision_mas_por_ti ??
+            r['$_comision_cobranza_mas_por']
+        ),
       };
     });
 
@@ -2423,6 +2455,33 @@ export async function publishWeekToSheets(
   let totalOld = 0;
   let totalNew = 0;
 
+  const DIR_MAS_POR_TI_COLS: Array<{ canonical: string; aliases: string[] }> = [
+    {
+      canonical: 'cobranza_mas_por_ti',
+      aliases: ['cobranza_mas_por_ti', '$_cobranza_mas_por_ti', 'cobranza_mas_x_ti'],
+    },
+    {
+      canonical: 'pct_comision_mas_por_ti',
+      aliases: [
+        'pct_comision_mas_por_ti',
+        '%_comision_cobranza_mas_por_ti',
+        'pct_comision_cobranza_mas_por_ti',
+        '%_comision_mas_por_ti',
+        '%_comision_cobranza_mas_por',
+      ],
+    },
+    {
+      canonical: 'comision_cobranza_mas_por_ti',
+      aliases: [
+        'comision_cobranza_mas_por_ti',
+        '$_comision_cobranza_mas_por_ti',
+        '$_comision_mas_por_ti',
+        'comision_mas_por_ti',
+        '$_comision_cobranza_mas_por',
+      ],
+    },
+  ];
+
   for (const s of snapshots) {
     if (s.oldRows.length) {
       await createBackupSheet(
@@ -2436,6 +2495,24 @@ export async function publishWeekToSheets(
       );
       totalOld += s.oldRows.length;
     }
+
+    const updatedHeaders = [...s.headers];
+    const isDirSheet =
+      s.t.key === 'coordinador' || s.t.key === 'gerente' || s.t.key === 'regional';
+    if (isDirSheet) {
+      const existingCanon = new Set(updatedHeaders.map((h) => canonFieldKey(h)));
+      for (const colDef of DIR_MAS_POR_TI_COLS) {
+        if (!colDef.aliases.some((a) => existingCanon.has(a))) {
+          updatedHeaders.push(colDef.canonical);
+          existingCanon.add(colDef.canonical);
+        }
+      }
+    }
+
+    const paddedKeep: CellVal[][] = s.keep.map((row) =>
+      updatedHeaders.map((_, idx) => (idx < row.length ? (row[idx] ?? '') : ''))
+    );
+
     const incoming: CellVal[][] = s.t.rows.map((obj) => {
       const merged: Record<string, unknown> = {
         ...obj,
@@ -2444,8 +2521,13 @@ export async function publishWeekToSheets(
         periodo,
       };
       if (mesSerial !== null) merged.mes = mesSerial;
-      return s.headers.map((h) => {
-        const v = merged[h] ?? merged[h.toLowerCase()];
+      return updatedHeaders.map((h) => {
+        const ch = canonFieldKey(h);
+        let v = merged[h] ?? merged[h.toLowerCase()] ?? merged[ch];
+        if (v === undefined && isDirSheet) {
+          const matchedCol = DIR_MAS_POR_TI_COLS.find((c) => c.aliases.includes(ch));
+          if (matchedCol) v = merged[matchedCol.canonical];
+        }
         return v === undefined || v === null || Number.isNaN(v) ? '' : (v as CellVal);
       });
     });
@@ -2453,8 +2535,8 @@ export async function publishWeekToSheets(
       accessToken,
       spreadsheetId,
       s.t.sheet,
-      s.headers,
-      s.keep.concat(incoming)
+      updatedHeaders,
+      paddedKeep.concat(incoming)
     );
     detalles[s.t.key] = incoming.length;
     totalNew += incoming.length;

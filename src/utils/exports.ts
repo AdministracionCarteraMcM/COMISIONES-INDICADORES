@@ -367,6 +367,12 @@ export function exportDirectorioExcel(
     'Com. Cobranza': r.comision_cobranza,
     'Com. Productividad': r.comision_productividad,
     'Apoyo Familiar': r.apoyo_familiar,
+    'Cobranza Más por Ti': r.cobranza_mas_por_ti ?? '',
+    '% Com. Más por Ti':
+      r.pct_comision_mas_por_ti != null
+        ? Number((r.pct_comision_mas_por_ti * 100).toFixed(2))
+        : '',
+    '$ Com. Más por Ti': r.comision_cobranza_mas_por_ti ?? '',
     'Incentivo Final': r.incentivo_final,
     'Total a Cobrar': r.total_a_cobrar,
   }));
@@ -392,6 +398,9 @@ export function exportDirectorioCSV(
     'Com. Cobranza',
     'Com. Productividad',
     'Apoyo Familiar',
+    'Cobranza Más por Ti',
+    '% Com. Más por Ti',
+    '$ Com. Más por Ti',
     'Incentivo Final',
     'Total a Cobrar',
   ];
@@ -407,6 +416,11 @@ export function exportDirectorioCSV(
     r.comision_cobranza,
     r.comision_productividad,
     r.apoyo_familiar,
+    r.cobranza_mas_por_ti ?? '',
+    r.pct_comision_mas_por_ti != null
+      ? Number((r.pct_comision_mas_por_ti * 100).toFixed(2))
+      : '',
+    r.comision_cobranza_mas_por_ti ?? '',
     r.incentivo_final,
     r.total_a_cobrar,
   ]);
@@ -423,7 +437,7 @@ export function exportDirectorioPDF(rows: DirectorioRow[], subtitle: string) {
 
   autoTable(doc, {
     startY: 64,
-    styles: { fontSize: 7.5, cellPadding: 4 },
+    styles: { fontSize: 7, cellPadding: 3.5 },
     headStyles: { fillColor: [15, 23, 42] },
     head: [
       [
@@ -434,6 +448,9 @@ export function exportDirectorioPDF(rows: DirectorioRow[], subtitle: string) {
         'Normalidad',
         'Prod. Equipo',
         'Com. Cobranza',
+        'Cob. Más por Ti',
+        '% Más por Ti',
+        '$ Más por Ti',
         'Incentivo Final',
         'Total a Cobrar',
       ],
@@ -446,6 +463,9 @@ export function exportDirectorioPDF(rows: DirectorioRow[], subtitle: string) {
       fmtPct(r.pct_normalidad),
       `${fmtNum(r.ejecutivos_productivos)} / ${fmtNum(r.num_ejecutivos)}`,
       fmtMoney(r.comision_cobranza),
+      r.cobranza_mas_por_ti != null ? fmtMoney(r.cobranza_mas_por_ti) : '—',
+      r.pct_comision_mas_por_ti != null ? fmtPct(r.pct_comision_mas_por_ti) : '—',
+      r.comision_cobranza_mas_por_ti != null ? fmtMoney(r.comision_cobranza_mas_por_ti) : '—',
       fmtMoney(r.incentivo_final),
       fmtMoney(r.total_a_cobrar),
     ]),

@@ -1164,6 +1164,8 @@ export interface ParsedWeeklyWorkbook {
     renovaciones: number;
     monto_renovaciones: number;
     ejecutivoTotalCobrar: number;
+    dirMasPorTiCount?: number;
+    dirMasPorTiComision?: number;
   };
 }
 
@@ -1371,6 +1373,35 @@ export async function parseWeeklyWorkbookFile(file: File): Promise<ParsedWeeklyW
     const getNum = (row: (string | number | null)[], ...names: string[]) =>
       num(getVal(row, ...names));
 
+    const getOptVal = (
+      row: (string | number | null)[],
+      aliases: string[],
+      fallbackRe?: RegExp
+    ): string | number | null => {
+      for (const n of aliases) {
+        const idx = colPos.get(cleanHeader(n));
+        if (idx !== undefined) return row[idx] ?? '';
+      }
+      if (fallbackRe) {
+        for (const [h, idx] of colPos.entries()) {
+          if (fallbackRe.test(h)) return row[idx] ?? '';
+        }
+      }
+      return null;
+    };
+    const parseOptNum = (v: string | number | null, isPct = false): number | null => {
+      if (v === null || v === undefined || v === '') return null;
+      if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+      const rawStr = String(v).trim();
+      if (!rawStr) return null;
+      const hasPctSign = rawStr.includes('%');
+      const cleaned = rawStr.replace(/[$,%\s]/g, '');
+      if (!cleaned) return null;
+      const parsed = Number(cleaned);
+      if (!Number.isFinite(parsed)) return null;
+      return isPct && hasPctSign ? parsed / 100 : parsed;
+    };
+
     const out: Record<string, unknown>[] = [];
     for (const row of matrix.slice(hdrIdx + 1)) {
       if (!row) continue;
@@ -1444,6 +1475,39 @@ export async function parseWeeklyWorkbookFile(file: File): Promise<ParsedWeeklyW
           coordinador: cleanHeader(getVal(row, 'COORDINADOR')) || '-',
         });
       } else {
+        const cobranzaMasPorTi = parseOptNum(
+          getOptVal(
+            row,
+            ['COBRANZA MAS POR TI', '$ COBRANZA MAS POR TI', 'COBRANZA MAS X TI'],
+            /^(?:\$\s*)?COBRANZA\s+MAS\s+(?:POR|X)\s+TI$/
+          )
+        );
+        const pctComMasPorTi = parseOptNum(
+          getOptVal(
+            row,
+            [
+              '% COMISION COBRANZA MAS POR TI',
+              '% COMISION MAS POR TI',
+              '% COMISION COBRANZA MAS POR',
+              '% COMISION X COBRANZA MAS POR TI',
+            ],
+            /^%.*COMISION.*MAS\s+(?:POR|X)/
+          ),
+          true
+        );
+        const comCobMasPorTi = parseOptNum(
+          getOptVal(
+            row,
+            [
+              '$ COMISION COBRANZA MAS POR TI',
+              'COMISION COBRANZA MAS POR TI',
+              '$ COMISION MAS POR TI',
+              'COMISION MAS POR TI',
+              '$ COMISION COBRANZA MAS POR',
+            ],
+            /^(?:\$\s*)?COMISION\s+(?:X\s+)?(?:COBRANZA\s+)?MAS\s+(?:POR|X)/
+          )
+        );
         Object.assign(base, {
           empleado: person,
           agencia: cleanHeader(getVal(row, 'AGENCIA')),
@@ -1453,6 +1517,9 @@ export async function parseWeeklyWorkbookFile(file: File): Promise<ParsedWeeklyW
           pct_comision_productividad: getNum(row, '% COMISION X PRODUCTIVIDAD'),
           comision_productividad: getNum(row, '$ COMISION +/- PRODUCTIVIDAD'),
           incentivo_final: getNum(row, 'INCENTIVO FINAL'),
+          cobranza_mas_por_ti: cobranzaMasPorTi,
+          pct_comision_mas_por_ti: pctComMasPorTi,
+          comision_cobranza_mas_por_ti: comCobMasPorTi,
         });
       }
       out.push(base);
@@ -1468,12 +1535,25 @@ export async function parseWeeklyWorkbookFile(file: File): Promise<ParsedWeeklyW
     'regional'
   );
 
+  const dirAllPreview = [...coordinadorRows, ...gerenteRows, ...regionalRows];
+  const dirMasPorTiCount = dirAllPreview.filter(
+    (r) =>
+      r.cobranza_mas_por_ti !== null &&
+      r.cobranza_mas_por_ti !== undefined
+  ).length;
+  const dirMasPorTiComision = dirAllPreview.reduce(
+    (s, r) => s + (typeof r.comision_cobranza_mas_por_ti === 'number' ? r.comision_cobranza_mas_por_ti : 0),
+    0
+  );
+
   const summary = {
     nuevos: indicadoresRows.reduce((s, r) => s + r.clientes_nuevos, 0),
     monto_nuevos: indicadoresRows.reduce((s, r) => s + r.monto_nuevos, 0),
     renovaciones: indicadoresRows.reduce((s, r) => s + r.renovaciones, 0),
     monto_renovaciones: indicadoresRows.reduce((s, r) => s + r.monto_renovaciones, 0),
     ejecutivoTotalCobrar: ejecutivoRows.reduce((s, r) => s + num(r.total_a_cobrar), 0),
+    dirMasPorTiCount,
+    dirMasPorTiComision,
   };
 
   return {
@@ -2040,7 +2120,15 @@ const DIR_FLOW_FIELDS: (keyof DirectorioRow)[] = [
 
 export function aggregateDirectorioRows(rows: DirectorioRow[]): DirectorioRow[] {
   const sorted = [...rows].sort((a, b) => a.corte - b.corte);
-  const map = new Map<string, DirectorioRow>();
+  const map = new Map<
+    string,
+    {
+      acc: DirectorioRow;
+      hasCobMasPorTi: boolean;
+      hasComMasPorTi: boolean;
+      pctVals: number[];
+    }
+  >();
   for (const r of sorted) {
     const key = `${r.rol_persona}|${personKey(r.empleado)}|${dailyRegionScopeKey(r.region)}|${normText(r.agencia)}`;
     if (!map.has(key)) {
@@ -2048,11 +2136,32 @@ export function aggregateDirectorioRows(rows: DirectorioRow[]): DirectorioRow[] 
       for (const f of DIR_FLOW_FIELDS) {
         (copy as unknown as Record<string, number>)[f] = 0;
       }
-      map.set(key, copy);
+      copy.cobranza_mas_por_ti = null;
+      copy.pct_comision_mas_por_ti = null;
+      copy.comision_cobranza_mas_por_ti = null;
+      map.set(key, {
+        acc: copy,
+        hasCobMasPorTi: false,
+        hasComMasPorTi: false,
+        pctVals: [],
+      });
     }
-    const acc = map.get(key)!;
+    const bucket = map.get(key)!;
+    const acc = bucket.acc;
     for (const f of DIR_FLOW_FIELDS) {
       (acc as unknown as Record<string, number>)[f] = num(acc[f]) + num(r[f]);
+    }
+    if (r.cobranza_mas_por_ti !== null && r.cobranza_mas_por_ti !== undefined) {
+      acc.cobranza_mas_por_ti = num(acc.cobranza_mas_por_ti) + num(r.cobranza_mas_por_ti);
+      bucket.hasCobMasPorTi = true;
+    }
+    if (r.comision_cobranza_mas_por_ti !== null && r.comision_cobranza_mas_por_ti !== undefined) {
+      acc.comision_cobranza_mas_por_ti =
+        num(acc.comision_cobranza_mas_por_ti) + num(r.comision_cobranza_mas_por_ti);
+      bucket.hasComMasPorTi = true;
+    }
+    if (r.pct_comision_mas_por_ti !== null && r.pct_comision_mas_por_ti !== undefined) {
+      bucket.pctVals.push(num(r.pct_comision_mas_por_ti));
     }
     acc.num_ejecutivos = r.num_ejecutivos;
     acc.ejecutivos_productivos = r.ejecutivos_productivos;
@@ -2065,9 +2174,31 @@ export function aggregateDirectorioRows(rows: DirectorioRow[]): DirectorioRow[] 
     acc.region = r.region || acc.region;
     acc.agencia = r.agencia || acc.agencia;
   }
-  return Array.from(map.values()).map((r) => ({
-    ...r,
-    pct_normalidad: r.pagos_esperados > 0 ? r.pagos_recibidos / r.pagos_esperados : null,
-  }));
+  return Array.from(map.values()).map(({ acc, hasCobMasPorTi, hasComMasPorTi, pctVals }) => {
+    let pctMas: number | null = null;
+    if (pctVals.length === 1) {
+      pctMas = pctVals[0];
+    } else if (pctVals.length > 1) {
+      const cob = num(acc.cobranza_mas_por_ti);
+      const com = num(acc.comision_cobranza_mas_por_ti);
+      pctMas =
+        hasCobMasPorTi && cob > 0
+          ? com / cob
+          : pctVals.reduce((s, v) => s + v, 0) / pctVals.length;
+    } else if (hasCobMasPorTi && num(acc.cobranza_mas_por_ti) > 0 && hasComMasPorTi) {
+      pctMas = num(acc.comision_cobranza_mas_por_ti) / num(acc.cobranza_mas_por_ti);
+    }
+    return {
+      ...acc,
+      cobranza_mas_por_ti: hasCobMasPorTi ? num(acc.cobranza_mas_por_ti) : null,
+      comision_cobranza_mas_por_ti: hasComMasPorTi ? num(acc.comision_cobranza_mas_por_ti) : null,
+      pct_comision_mas_por_ti: pctMas,
+      pct_normalidad: rNormalidad(acc),
+    };
+  });
+}
+
+function rNormalidad(r: DirectorioRow): number | null {
+  return r.pagos_esperados > 0 ? r.pagos_recibidos / r.pagos_esperados : null;
 }
 
