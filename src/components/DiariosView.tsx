@@ -113,6 +113,8 @@ export const DiariosView: React.FC<DiariosViewProps> = ({
     [rowsAtDate, region, sucursal]
   );
 
+  const [onlyRisk, setOnlyRisk] = useState<boolean>(false);
+
   const filteredCurrent = useMemo(
     () =>
       rowsAtDate.filter((r) => {
@@ -122,6 +124,60 @@ export const DiariosView: React.FC<DiariosViewProps> = ({
         return true;
       }),
     [rowsAtDate, region, sucursal, asesor]
+  );
+
+  const prevLoadedDate = useMemo(() => {
+    if (!selectedDate) return '';
+    const idx = loadedDates.indexOf(selectedDate);
+    if (idx > 0) return loadedDates[idx - 1];
+    const earlier = loadedDates.filter((d) => d < selectedDate);
+    return earlier.length ? earlier[earlier.length - 1] : '';
+  }, [loadedDates, selectedDate]);
+
+  const prevNormByAsesor = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!prevLoadedDate) return map;
+    for (const r of scopedDailyRows) {
+      if (r.FECHACORTE !== prevLoadedDate) continue;
+      const pe = num(r.PAGOS_ESPERADOS_ACUM);
+      const pr = num(r.PAGOS_RECIBIDOS_ACUM);
+      const norm = pe > 0 ? pr / pe : num(r.NORMALIDAD_ACUM);
+      const key = `${(r.COD_ASESOR || r.ASESOR).trim().toUpperCase()}`;
+      map.set(key, norm);
+    }
+    return map;
+  }, [scopedDailyRows, prevLoadedDate]);
+
+  const enrichedAsesores = useMemo(() => {
+    return filteredCurrent.map((r) => {
+      const pe = num(r.PAGOS_ESPERADOS_ACUM);
+      const pr = num(r.PAGOS_RECIBIDOS_ACUM);
+      const norm = pe > 0 ? pr / pe : num(r.NORMALIDAD_ACUM);
+      const key = `${(r.COD_ASESOR || r.ASESOR).trim().toUpperCase()}`;
+      const prevNorm = prevNormByAsesor.get(key);
+      const normDeltaPp = prevNorm !== undefined ? (norm - prevNorm) * 100 : null;
+      const isLowNorm = pe > 0 && norm < 0.9;
+      const isDrop = normDeltaPp !== null && normDeltaPp <= -1.5;
+      const isRisk = isLowNorm || isDrop;
+      return {
+        row: r,
+        pe,
+        pr,
+        norm,
+        normDeltaPp,
+        isRisk,
+      };
+    });
+  }, [filteredCurrent, prevNormByAsesor]);
+
+  const dailyRiskCount = useMemo(
+    () => enrichedAsesores.filter((x) => x.isRisk).length,
+    [enrichedAsesores]
+  );
+
+  const visibleAsesores = useMemo(
+    () => (onlyRisk ? enrichedAsesores.filter((x) => x.isRisk) : enrichedAsesores),
+    [enrichedAsesores, onlyRisk]
   );
 
   const metrics = useMemo(() => computeDailyMetrics(filteredCurrent), [filteredCurrent]);
@@ -557,10 +613,31 @@ export const DiariosView: React.FC<DiariosViewProps> = ({
 
       {/* Asesor Detail Table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-slate-900">
-            Detalle por Asesor ({filteredCurrent.length})
-          </h3>
+        <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <h3 className="text-sm font-semibold text-slate-900">
+              Detalle por Asesor ({visibleAsesores.length}
+              {onlyRisk ? ` de ${enrichedAsesores.length}` : ''})
+            </h3>
+            {prevLoadedDate && (
+              <span className="text-[11px] text-slate-500">
+                Comparado vs {prevLoadedDate}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setOnlyRisk((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+              onlyRisk
+                ? 'bg-red-600 text-white border-red-600'
+                : dailyRiskCount > 0
+                  ? 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+                  : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            <span>Solo en foco rojo / riesgo ({dailyRiskCount})</span>
+          </button>
         </div>
         <div className="overflow-x-auto max-h-96">
           <table className="w-full text-left border-collapse text-xs">
@@ -577,10 +654,7 @@ export const DiariosView: React.FC<DiariosViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filteredCurrent.slice(0, 100).map((r, i) => {
-                const pe = num(r.PAGOS_ESPERADOS_ACUM);
-                const pr = num(r.PAGOS_RECIBIDOS_ACUM);
-                const norm = pe > 0 ? pr / pe : num(r.NORMALIDAD_ACUM);
+              {visibleAsesores.slice(0, 100).map(({ row: r, pe, pr, norm, normDeltaPp, isRisk }, i) => {
                 const rl =
                   num(r.COMISION_COBRANZA_REAL) +
                   num(r.BONO_EXCELENCIA_REAL) +
@@ -589,15 +663,46 @@ export const DiariosView: React.FC<DiariosViewProps> = ({
                   num(r.COMISION_COBRANZA_POTENCIAL) +
                   num(r.BONO_EXCELENCIA_POTENCIAL) +
                   num(r.COMISION_MAS_POR_TI_POTENCIAL);
+                const deltaSign =
+                  normDeltaPp !== null && Math.abs(normDeltaPp) >= 0.05
+                    ? normDeltaPp > 0
+                      ? '▲'
+                      : '▼'
+                    : null;
                 return (
-                  <tr key={`${r.COD_ASESOR}-${i}`} className="hover:bg-slate-50">
-                    <td className="py-2.5 px-3 font-semibold text-slate-900">{r.ASESOR}</td>
+                  <tr
+                    key={`${r.COD_ASESOR}-${i}`}
+                    className={isRisk ? 'bg-red-50/40 hover:bg-red-50/70' : 'hover:bg-slate-50'}
+                  >
+                    <td className="py-2.5 px-3 font-semibold text-slate-900">
+                      <div className="flex items-center gap-1.5">
+                        {isRisk && (
+                          <span
+                            className="inline-block w-2 h-2 rounded-full bg-red-600 shrink-0"
+                            title="Foco rojo (< 90% o caída pronunciada)"
+                          />
+                        )}
+                        <span>{r.ASESOR}</span>
+                      </div>
+                    </td>
                     <td className="py-2.5 px-3 text-slate-600">
                       {regionDisplayName(r.REGIONAL)} · {r.SUCURSAL}
                     </td>
                     <td className="py-2.5 px-3 text-slate-600">{r.MODELO_COMISION_PAGADO || '-'}</td>
                     <td className="py-2.5 px-3 text-right tabular-nums font-semibold">
-                      {fmtPct(norm)}
+                      <span className={norm < 0.9 && pe > 0 ? 'text-red-700' : 'text-slate-900'}>
+                        {fmtPct(norm)}
+                      </span>
+                      {deltaSign && normDeltaPp !== null && (
+                        <span
+                          className={`ml-1.5 text-[10px] font-bold ${
+                            normDeltaPp > 0 ? 'text-emerald-700' : 'text-red-700'
+                          }`}
+                        >
+                          {deltaSign}
+                          {Math.abs(normDeltaPp).toFixed(1)} pp
+                        </span>
+                      )}
                     </td>
                     <td className="py-2.5 px-3 text-right tabular-nums text-slate-600">
                       {fmtNum(pr)} / {fmtNum(pe)}
@@ -612,6 +717,13 @@ export const DiariosView: React.FC<DiariosViewProps> = ({
                   </tr>
                 );
               })}
+              {visibleAsesores.length === 0 && (
+                <tr>
+                  <td colSpan={8} className="py-8 text-center text-xs text-slate-500">
+                    No hay asesores en foco rojo para los filtros actuales.
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>

@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart3,
   ChevronDown,
   ChevronRight,
@@ -70,6 +71,11 @@ import {
   TrendLineChart,
 } from './Charts';
 import { IndicadoresEvolutionChart } from './IndicadoresEvolutionChart';
+import {
+  evaluateIndicadoresRisk,
+  matchesRiskFilter,
+  type RiskFilterMode,
+} from '../utils/riskAlerts';
 
 interface IndicadoresViewProps {
   cortes: CorteRow[];
@@ -133,6 +139,56 @@ const SemaforoBadge: React.FC<{ pct: number | null }> = ({ pct }) => {
   );
 };
 
+const DeltaIndicator: React.FC<{
+  delta: number | null;
+  unit?: '%' | 'pp';
+  invertColors?: boolean;
+  tone?: 'light' | 'dark';
+  baseline?: string;
+}> = ({ delta, unit = '%', invertColors = false, tone = 'light', baseline }) => {
+  if (delta === null || !Number.isFinite(delta)) return null;
+  const flat = Math.abs(delta) < 0.05;
+  const isUp = delta > 0;
+  const isGood = invertColors ? !isUp : isUp;
+  const arrow = flat ? '•' : isUp ? '▲' : '▼';
+  const signed = `${isUp ? '+' : isUp === false && !flat ? '-' : ''}${Math.abs(delta).toFixed(1)} ${unit}`;
+
+  if (tone === 'dark') {
+    const cls = flat
+      ? 'bg-white/10 text-white/80'
+      : isGood
+      ? 'bg-emerald-400/20 text-emerald-100'
+      : 'bg-black/25 text-white';
+    return (
+      <span
+        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-semibold tabular-nums ${cls}`}
+        title={baseline ? `Comparado vs ${baseline}` : undefined}
+      >
+        <span aria-hidden="true">{arrow}</span>
+        <span>{signed}</span>
+        {baseline && <span className="opacity-80 font-normal">vs {baseline}</span>}
+      </span>
+    );
+  }
+
+  const cls = flat
+    ? 'text-slate-400'
+    : isGood
+    ? 'text-emerald-700'
+    : 'text-red-700';
+
+  return (
+    <span
+      className={`inline-flex items-center gap-0.5 text-[11px] font-semibold tabular-nums ${cls}`}
+      title={baseline ? `Comparado vs ${baseline}` : undefined}
+    >
+      <span aria-hidden="true">{arrow}</span>
+      <span>{signed}</span>
+      {baseline && <span className="text-slate-400 font-normal ml-0.5">vs {baseline}</span>}
+    </span>
+  );
+};
+
 export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
   cortes,
   scopedRows,
@@ -143,8 +199,11 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
   userNombre,
   metas = [],
 }) => {
+  const subTabsRef = useRef<HTMLDivElement | null>(null);
   const [subTab, setSubTab] = useState<IndSubTab>('estructura');
   const [showCharts, setShowCharts] = useState(true);
+  const [showAlertsDetail, setShowAlertsDetail] = useState(true);
+  const [riskFilter, setRiskFilter] = useState<RiskFilterMode>('all');
   const [expanded, setExpanded] = useState<Set<string>>(
     () => new Set(['root', 't:1', 't:2', 't:3'])
   );
@@ -267,8 +326,44 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
     };
   }, [aggRows, rosterAggRows]);
 
-  // Territory tree
-  const tree = useMemo(() => buildTerritoryTree(aggRows), [aggRows]);
+  // Week-over-week deltas and Red-Focus Risk Evaluation
+  const riskEval = useMemo(
+    () =>
+      evaluateIndicadoresRisk({
+        allFilteredRows: hierarchyFilteredAllCortes,
+        rosterAggRows,
+        selectedCortes: filters.selectedCortes,
+        cortesMeta: cortes,
+      }),
+    [hierarchyFilteredAllCortes, rosterAggRows, filters.selectedCortes, cortes]
+  );
+
+  // Territory tree (filtered when riskFilter !== 'all')
+  const treeSourceRows = useMemo(() => {
+    if (riskFilter === 'all') return aggRows;
+    return aggRows.filter(
+      (r) =>
+        !isSinRoster(r) &&
+        matchesRiskFilter(riskEval.execMap.get(personKey(r.ejecutivo)), riskFilter)
+    );
+  }, [aggRows, riskFilter, riskEval.execMap]);
+
+  const tree = useMemo(() => buildTerritoryTree(treeSourceRows), [treeSourceRows]);
+
+  // Previous week tree metrics lookup for ▲ / ▼ deltas in Estructura dinámica
+  const prevTreeMap = useMemo(() => {
+    const m = new Map<string, { norm: number | null; moraPct: number }>();
+    if (!riskEval.kpiDeltas.hasPrev || !riskEval.prevAggRows.length) return m;
+    const prevTree = buildTerritoryTree(riskEval.prevAggRows);
+    const walk = (n: TreeNode) => {
+      const norm = n.m.pe > 0 ? n.m.pr / n.m.pe : null;
+      const moraPct = n.m.saldo > 0 ? n.m.mora / n.m.saldo : 0;
+      m.set(n.id, { norm, moraPct });
+      n.kids.forEach(walk);
+    };
+    walk(prevTree.root);
+    return m;
+  }, [riskEval.kpiDeltas.hasPrev, riskEval.prevAggRows]);
 
   const toggleNode = (id: string) => {
     setExpanded((prev) => {
@@ -1067,10 +1162,16 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
     userNombre,
   ]);
 
-  // Sortable paginated table (roster executives)
+  // Sortable paginated table (roster executives + risk filter)
   const tableRows = useMemo(() => {
     const q = tableSearch.trim().toLowerCase();
     const filtered = rosterAggRows.filter((r) => {
+      if (
+        riskFilter !== 'all' &&
+        !matchesRiskFilter(riskEval.execMap.get(personKey(r.ejecutivo)), riskFilter)
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         r.ejecutivo.toLowerCase().includes(q) ||
@@ -1090,7 +1191,7 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
       const nb = Number(bv ?? -1);
       return sortDir === 'asc' ? na - nb : nb - na;
     });
-  }, [rosterAggRows, tableSearch, sortKey, sortDir]);
+  }, [rosterAggRows, tableSearch, sortKey, sortDir, riskFilter, riskEval.execMap]);
 
   const totalPages = Math.max(1, Math.ceil(tableRows.length / pageSize));
   const safePage = Math.min(page, totalPages);
@@ -1120,11 +1221,29 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
     return `${sel.length} semanas seleccionadas`;
   }, [cortes, filters.selectedCortes]);
 
+  const applyRiskFilterAndOpen = (mode: RiskFilterMode, searchName?: string) => {
+    setRiskFilter(mode);
+    if (searchName !== undefined) {
+      setTableSearch(searchName);
+    }
+    setPage(1);
+    setSubTab('tabla');
+    requestAnimationFrame(() => {
+      subTabsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  };
+
   const renderTreeRows = (node: TreeNode): React.ReactNode[] => {
     const isOpen = expanded.has(node.id);
     const hasKids = node.kids.length > 0;
     const norm = node.m.pe > 0 ? node.m.pr / node.m.pe : null;
     const moraPct = node.m.saldo > 0 ? node.m.mora / node.m.saldo : 0;
+    const prevNode = prevTreeMap.get(node.id);
+    const normDeltaPp =
+      norm !== null && prevNode?.norm !== null && prevNode?.norm !== undefined
+        ? (norm - prevNode.norm) * 100
+        : null;
+    const moraDeltaPp = prevNode ? (moraPct - prevNode.moraPct) * 100 : null;
     const indentPx = node.lvl * 18;
 
     const rows: React.ReactNode[] = [
@@ -1179,7 +1298,8 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
           {fmtNum(node.m.pr)} / {fmtNum(node.m.pe)}
         </td>
         <td className="py-2.5 px-3 text-xs text-right tabular-nums font-semibold text-slate-900">
-          <div className="inline-flex items-center gap-2">
+          <div className="inline-flex items-center justify-end gap-2">
+            <DeltaIndicator delta={normDeltaPp} unit="pp" />
             <span>{fmtPct(norm)}</span>
             <SemaforoBadge pct={norm} />
           </div>
@@ -1188,7 +1308,10 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
           {fmtMoneyCompact(node.m.saldo)}
         </td>
         <td className="py-2.5 px-3 text-xs text-right tabular-nums text-slate-600">
-          {fmtPct(moraPct)}
+          <div className="inline-flex items-center justify-end gap-1.5">
+            <DeltaIndicator delta={moraDeltaPp} unit="pp" invertColors />
+            <span>{fmtPct(moraPct)}</span>
+          </div>
         </td>
       </tr>,
     ];
@@ -1268,6 +1391,16 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
             <p className="text-xs font-medium text-blue-100 uppercase tracking-wider">Colocación Total</p>
             <p className="text-2xl font-bold tabular-nums mt-1">{fmtMoneyCompact(kpis.colocacionSemanal || kpis.desembolso)}</p>
             <p className="text-xs text-blue-100 mt-1">Nuevos: {fmtMoneyShort(kpis.montoNuevos)} · Renov: {fmtMoneyShort(kpis.montoRenov)}</p>
+            {riskEval.kpiDeltas.hasPrev && (
+              <div className="mt-2">
+                <DeltaIndicator
+                  delta={riskEval.kpiDeltas.colocPct}
+                  unit="%"
+                  tone="dark"
+                  baseline={riskEval.kpiDeltas.prevLabel}
+                />
+              </div>
+            )}
           </div>
           <div className="w-12 h-12 rounded-xl bg-white/15 border border-white/20 flex items-center justify-center shrink-0">
             <BanknotesBundleIcon variant="light" className="w-8 h-8" />
@@ -1278,6 +1411,17 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
             <p className="text-xs font-medium text-red-100 uppercase tracking-wider">Cartera Vencida (Mora)</p>
             <p className="text-2xl font-bold tabular-nums mt-1">{fmtMoneyCompact(kpis.moraTotal)}</p>
             <p className="text-xs text-red-100 mt-1">Índice de mora: {fmtPct(kpis.pctMora)}</p>
+            {riskEval.kpiDeltas.hasPrev && (
+              <div className="mt-2">
+                <DeltaIndicator
+                  delta={riskEval.kpiDeltas.moraPctPp}
+                  unit="pp"
+                  invertColors
+                  tone="dark"
+                  baseline={riskEval.kpiDeltas.prevLabel}
+                />
+              </div>
+            )}
           </div>
           <div className="w-12 h-12 rounded-xl bg-white/15 border border-white/20 flex items-center justify-center shrink-0">
             <OverduePortfolioIcon variant="light" className="w-8 h-8" />
@@ -1288,6 +1432,16 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
             <p className="text-xs font-medium text-slate-300 uppercase tracking-wider">Número de Créditos</p>
             <p className="text-2xl font-bold tabular-nums mt-1">{fmtNum(kpis.numCreditosTotal)}</p>
             <p className="text-xs text-slate-300 mt-1">Clientes vigentes en selección</p>
+            {riskEval.kpiDeltas.hasPrev && (
+              <div className="mt-2">
+                <DeltaIndicator
+                  delta={riskEval.kpiDeltas.creditosPct}
+                  unit="%"
+                  tone="dark"
+                  baseline={riskEval.kpiDeltas.prevLabel}
+                />
+              </div>
+            )}
           </div>
           <div className="w-12 h-12 rounded-xl bg-white/10 border border-white/15 flex items-center justify-center shrink-0">
             <CreditContractsIcon variant="light" className="w-8 h-8" />
@@ -1317,10 +1471,18 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
               Meta {fmtPct(METAS.normalidad)}
             </span>
           </div>
-          <p className="text-xs text-slate-500 mt-2 tabular-nums">
-            {fmtNum(kpis.pagosRecibidos)} recibidos de{' '}
-            {fmtNum(kpis.pagosEsperados)} esperados
-          </p>
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
+            <p className="text-xs text-slate-500 tabular-nums">
+              {fmtNum(kpis.pagosRecibidos)} / {fmtNum(kpis.pagosEsperados)} pagos
+            </p>
+            {riskEval.kpiDeltas.hasPrev && (
+              <DeltaIndicator
+                delta={riskEval.kpiDeltas.normPp}
+                unit="pp"
+                baseline={riskEval.kpiDeltas.prevLabel}
+              />
+            )}
+          </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between">
@@ -1342,9 +1504,18 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
               {fmtMoneyCompact(kpis.totalPagare)}
             </span>
           </div>
-          <p className="text-xs text-slate-500 mt-2 tabular-nums">
-            Saldo: {fmtMoneyShort(kpis.saldoTotal)} · Mora: {fmtMoneyShort(kpis.moraTotal)}
-          </p>
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
+            <p className="text-xs text-slate-500 tabular-nums">
+              Saldo: {fmtMoneyShort(kpis.saldoTotal)} · Mora: {fmtMoneyShort(kpis.moraTotal)}
+            </p>
+            {riskEval.kpiDeltas.hasPrev && (
+              <DeltaIndicator
+                delta={riskEval.kpiDeltas.pagarePct}
+                unit="%"
+                baseline={riskEval.kpiDeltas.prevLabel}
+              />
+            )}
+          </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between">
@@ -1366,9 +1537,18 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
               {fmtMoneyCompact(kpis.montoRecibido)}
             </span>
           </div>
-          <p className="text-xs text-slate-500 mt-2 tabular-nums">
-            Esperado: {fmtMoneyCompact(kpis.montoEsperado)}
-          </p>
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
+            <p className="text-xs text-slate-500 tabular-nums">
+              Esperado: {fmtMoneyCompact(kpis.montoEsperado)}
+            </p>
+            {riskEval.kpiDeltas.hasPrev && (
+              <DeltaIndicator
+                delta={riskEval.kpiDeltas.cobranzaPct}
+                unit="%"
+                baseline={riskEval.kpiDeltas.prevLabel}
+              />
+            )}
+          </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between">
@@ -1385,11 +1565,20 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
               {fmtMoneyCompact(kpis.colocacionSemanal || kpis.desembolso)}
             </span>
           </div>
-          <p className="text-xs text-slate-500 mt-2 tabular-nums">
-            Nuevos ({fmtNum(kpis.clientesNuevos)}):{' '}
-            {fmtMoneyShort(kpis.montoNuevos)} · Renov ({fmtNum(kpis.renovaciones)}):{' '}
-            {fmtMoneyShort(kpis.montoRenov)}
-          </p>
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
+            <p className="text-xs text-slate-500 tabular-nums">
+              Nuevos ({fmtNum(kpis.clientesNuevos)}):{' '}
+              {fmtMoneyShort(kpis.montoNuevos)} · Renov ({fmtNum(kpis.renovaciones)}):{' '}
+              {fmtMoneyShort(kpis.montoRenov)}
+            </p>
+            {riskEval.kpiDeltas.hasPrev && (
+              <DeltaIndicator
+                delta={riskEval.kpiDeltas.colocPct}
+                unit="%"
+                baseline={riskEval.kpiDeltas.prevLabel}
+              />
+            )}
+          </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between">
@@ -1409,10 +1598,19 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
               {fmtNum(kpis.ejecCount)} ejecutivos
             </span>
           </div>
-          <p className="text-xs text-slate-500 mt-2 tabular-nums">
-            Saldo prom./cliente: {fmtMoneyCompact(kpis.montoPromCliente)} (Meta{' '}
-            {fmtMoneyCompact(METAS.montoPromedio)})
-          </p>
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
+            <p className="text-xs text-slate-500 tabular-nums">
+              Prom./cliente: {fmtMoneyCompact(kpis.montoPromCliente)} (Meta{' '}
+              {fmtMoneyCompact(METAS.montoPromedio)})
+            </p>
+            {riskEval.kpiDeltas.hasPrev && (
+              <DeltaIndicator
+                delta={riskEval.kpiDeltas.clientesPct}
+                unit="%"
+                baseline={riskEval.kpiDeltas.prevLabel}
+              />
+            )}
+          </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between">
@@ -1432,10 +1630,245 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
               {fmtNum(kpis.ejecCount)} activos
             </span>
           </div>
-          <p className="text-xs text-slate-500 mt-2 tabular-nums">
-            Pagaré total / ejecutivos activos · Meta: {fmtMoneyShort(METAS.carteraPorEjecutivo)}
-          </p>
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
+            <p className="text-xs text-slate-500 tabular-nums">
+              Meta: {fmtMoneyShort(METAS.carteraPorEjecutivo)}
+            </p>
+            {riskEval.kpiDeltas.hasPrev && (
+              <DeltaIndicator
+                delta={riskEval.kpiDeltas.promEjPct}
+                unit="%"
+                baseline={riskEval.kpiDeltas.prevLabel}
+              />
+            )}
+          </div>
         </div>
+      </div>
+
+      {/* Alertas de Foco Rojo y Variaciones */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70">
+          <div className="flex flex-wrap items-center gap-2">
+            <AlertTriangle
+              className={`w-4 h-4 shrink-0 ${
+                riskEval.riskCount > 0 ? 'text-red-600' : 'text-emerald-600'
+              }`}
+            />
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800">
+              Alertas de Foco Rojo y Variaciones
+            </h3>
+            <span className="text-xs text-slate-500">
+              {riskEval.kpiDeltas.hasPrev
+                ? `Comparativo ${riskEval.kpiDeltas.currLabel} vs ${riskEval.kpiDeltas.prevLabel}`
+                : 'Sin semana previa para comparativo'}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setRiskFilter((prev) => (prev === 'risk' ? 'all' : 'risk'));
+                setPage(1);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors ${
+                riskFilter === 'risk'
+                  ? 'bg-red-600 text-white border-red-600'
+                  : 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+              }`}
+            >
+              <span>Solo en foco rojo / riesgo</span>
+              <span className="tabular-nums">({riskEval.riskCount})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setRiskFilter((prev) => (prev === 'norm_drop' ? 'all' : 'norm_drop'));
+                setPage(1);
+              }}
+              disabled={!riskEval.kpiDeltas.hasPrev}
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors disabled:opacity-40 ${
+                riskFilter === 'norm_drop'
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <span className="text-red-600" aria-hidden="true">
+                {riskFilter === 'norm_drop' ? '' : '▼'}
+              </span>
+              <span>Bajó normalidad ({riskEval.normDropCount})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setRiskFilter((prev) => (prev === 'mora_up' ? 'all' : 'mora_up'));
+                setPage(1);
+              }}
+              disabled={!riskEval.kpiDeltas.hasPrev}
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors disabled:opacity-40 ${
+                riskFilter === 'mora_up'
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <span className="text-red-600" aria-hidden="true">
+                {riskFilter === 'mora_up' ? '' : '▲'}
+              </span>
+              <span>Subió mora ({riskEval.moraUpCount})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowAlertsDetail((v) => !v)}
+              className="text-xs font-medium text-slate-600 hover:text-slate-900 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white"
+            >
+              {showAlertsDetail ? 'Ocultar' : 'Ver detalle'}
+            </button>
+          </div>
+        </div>
+
+        {showAlertsDetail && (
+          <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-slate-200">
+            {/* Column 1: Low Normality */}
+            <div className="p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-700">
+                  Normalidad en rojo (&lt; 90%)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => applyRiskFilterAndOpen('risk')}
+                  className="text-xs font-bold text-red-700 hover:underline tabular-nums"
+                >
+                  {riskEval.lowNormCount} ejecutivos
+                </button>
+              </div>
+              {riskEval.topLowNorm.length ? (
+                <div className="space-y-1.5">
+                  {riskEval.topLowNorm.map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => applyRiskFilterAndOpen('risk', item.ejecutivo)}
+                      className="w-full text-left flex items-center justify-between gap-2 py-1 px-2 -mx-2 rounded-md hover:bg-slate-50 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-semibold text-slate-900 truncate">{item.ejecutivo}</p>
+                        <p className="text-[11px] text-slate-500 truncate">
+                          {regionDisplayName(item.region)} · {item.agencia}
+                        </p>
+                      </div>
+                      <div className="text-right shrink-0 tabular-nums">
+                        <p className="font-bold text-red-700">{fmtPct(item.currNorm)}</p>
+                        {item.normDeltaPp !== null && (
+                          <DeltaIndicator delta={item.normDeltaPp} unit="pp" />
+                        )}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500 py-2">
+                  Sin ejecutivos por debajo de 90% de normalidad.
+                </p>
+              )}
+            </div>
+
+            {/* Column 2: Biggest Normality Drops */}
+            <div className="p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-700">
+                  Mayor caída en normalidad (▼)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => applyRiskFilterAndOpen('norm_drop')}
+                  className="text-xs font-bold text-red-700 hover:underline tabular-nums"
+                >
+                  {riskEval.normDropCount} alertas
+                </button>
+              </div>
+              {riskEval.topNormDrops.length ? (
+                <div className="space-y-1.5">
+                  {riskEval.topNormDrops.map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => applyRiskFilterAndOpen('norm_drop', item.ejecutivo)}
+                      className="w-full text-left flex items-center justify-between gap-2 py-1 px-2 -mx-2 rounded-md hover:bg-slate-50 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-semibold text-slate-900 truncate">{item.ejecutivo}</p>
+                        <p className="text-[11px] text-slate-500 truncate">
+                          {regionDisplayName(item.region)} · {item.agencia}
+                        </p>
+                      </div>
+                      <div className="text-right shrink-0 tabular-nums">
+                        <DeltaIndicator delta={item.normDeltaPp} unit="pp" />
+                        <p className="text-[11px] text-slate-500">Actual: {fmtPct(item.currNorm)}</p>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500 py-2">
+                  {riskEval.kpiDeltas.hasPrev
+                    ? 'Sin caídas ≥ 1.5 pp respecto a la semana anterior.'
+                    : 'Disponible al contar con al menos 2 cortes semanales.'}
+                </p>
+              )}
+            </div>
+
+            {/* Column 3: Biggest Mora Spikes */}
+            <div className="p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-700">
+                  Subieron en mora (▲)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => applyRiskFilterAndOpen('mora_up')}
+                  className="text-xs font-bold text-red-700 hover:underline tabular-nums"
+                >
+                  {riskEval.moraUpCount} alertas
+                </button>
+              </div>
+              {riskEval.topMoraSpikes.length ? (
+                <div className="space-y-1.5">
+                  {riskEval.topMoraSpikes.map((item) => (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => applyRiskFilterAndOpen('mora_up', item.ejecutivo)}
+                      className="w-full text-left flex items-center justify-between gap-2 py-1 px-2 -mx-2 rounded-md hover:bg-slate-50 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-semibold text-slate-900 truncate">{item.ejecutivo}</p>
+                        <p className="text-[11px] text-slate-500 truncate">
+                          {regionDisplayName(item.region)} · {item.agencia}
+                        </p>
+                      </div>
+                      <div className="text-right shrink-0 tabular-nums">
+                        <DeltaIndicator delta={item.moraPctDeltaPp} unit="pp" invertColors />
+                        <p className="text-[11px] text-slate-500">
+                          Mora: {fmtMoneyShort(item.currMoraAmt)} ({fmtPct(item.currMoraPct)})
+                        </p>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500 py-2">
+                  {riskEval.kpiDeltas.hasPrev
+                    ? 'Sin incrementos ≥ 0.5 pp en índice de mora.'
+                    : 'Disponible al contar con al menos 2 cortes semanales.'}
+                </p>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Visible Charts Dashboard Section */}
@@ -1631,7 +2064,7 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
       </div>
 
       {/* Sub-navigation Data Tabs */}
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      <div ref={subTabsRef} className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-4 py-2.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-1">
             {[
@@ -1699,11 +2132,35 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
         {subTab === 'estructura' && (
           <div>
             <div className="px-4 py-2.5 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs text-slate-500">
-                Jerarquía Territorio → Región → Agencia → Ejecutivo ({fmtNum(aggRows.length)}{' '}
-                registros)
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs text-slate-500">
+                  Jerarquía Territorio → Región → Agencia → Ejecutivo ({fmtNum(treeSourceRows.length)}{' '}
+                  registros)
+                </span>
+                {riskFilter !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => setRiskFilter('all')}
+                    className="px-2 py-0.5 text-[11px] font-semibold bg-red-600 text-white rounded hover:bg-red-700"
+                  >
+                    Filtro foco rojo activo · Limpiar
+                  </button>
+                )}
+              </div>
               <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setRiskFilter((prev) => (prev === 'risk' ? 'all' : 'risk'))
+                  }
+                  className={`px-2.5 py-1 text-xs font-semibold rounded-md border transition-colors ${
+                    riskFilter === 'risk'
+                      ? 'bg-red-600 text-white border-red-600'
+                      : 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+                  }`}
+                >
+                  Solo en foco rojo / riesgo ({riskEval.riskCount})
+                </button>
                 <button
                   type="button"
                   onClick={expandOnlyRegions}
@@ -1759,34 +2216,40 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
                 </span>
               </div>
               <div className="divide-y divide-slate-100">
-                {ranking.best.map((r, i) => (
-                  <div
-                    key={`${r.ejecutivo}-${i}`}
-                    className="px-4 py-2.5 flex items-center justify-between gap-3"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span className="w-5 h-5 rounded-full bg-emerald-100 text-emerald-800 text-[11px] font-bold flex items-center justify-center shrink-0 tabular-nums">
-                        {i + 1}
-                      </span>
-                      <div className="min-w-0">
-                        <p className="text-xs font-semibold text-slate-900 truncate">
-                          {r.ejecutivo}
-                        </p>
-                        <p className="text-[11px] text-slate-500 truncate">
-                          {regionDisplayName(r.region)} · {r.agencia}
+                {ranking.best.map((r, i) => {
+                  const ev = riskEval.execMap.get(personKey(r.ejecutivo));
+                  return (
+                    <div
+                      key={`${r.ejecutivo}-${i}`}
+                      className="px-4 py-2.5 flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="w-5 h-5 rounded-full bg-emerald-100 text-emerald-800 text-[11px] font-bold flex items-center justify-center shrink-0 tabular-nums">
+                          {i + 1}
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-slate-900 truncate">
+                            {r.ejecutivo}
+                          </p>
+                          <p className="text-[11px] text-slate-500 truncate">
+                            {regionDisplayName(r.region)} · {r.agencia}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <div className="inline-flex items-center gap-1.5">
+                          {ev && <DeltaIndicator delta={ev.normDeltaPp} unit="pp" />}
+                          <p className="text-xs font-bold text-emerald-700 tabular-nums">
+                            {fmtPct(r.pct_normalidad)}
+                          </p>
+                        </div>
+                        <p className="text-[11px] text-slate-500 tabular-nums">
+                          {fmtNum(r.pagos_recibidos)} / {fmtNum(r.pagos_esperados)}
                         </p>
                       </div>
                     </div>
-                    <div className="text-right shrink-0">
-                      <p className="text-xs font-bold text-emerald-700 tabular-nums">
-                        {fmtPct(r.pct_normalidad)}
-                      </p>
-                      <p className="text-[11px] text-slate-500 tabular-nums">
-                        {fmtNum(r.pagos_recibidos)} / {fmtNum(r.pagos_esperados)}
-                      </p>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
                 {ranking.best.length === 0 && (
                   <p className="py-8 text-center text-xs text-slate-500">
                     Sin ejecutivos elegibles.
@@ -1805,34 +2268,40 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
                 </span>
               </div>
               <div className="divide-y divide-slate-100">
-                {ranking.worst.map((r, i) => (
-                  <div
-                    key={`${r.ejecutivo}-${i}`}
-                    className="px-4 py-2.5 flex items-center justify-between gap-3"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span className="w-5 h-5 rounded-full bg-red-100 text-red-800 text-[11px] font-bold flex items-center justify-center shrink-0 tabular-nums">
-                        {i + 1}
-                      </span>
-                      <div className="min-w-0">
-                        <p className="text-xs font-semibold text-slate-900 truncate">
-                          {r.ejecutivo}
-                        </p>
-                        <p className="text-[11px] text-slate-500 truncate">
-                          {regionDisplayName(r.region)} · {r.agencia}
+                {ranking.worst.map((r, i) => {
+                  const ev = riskEval.execMap.get(personKey(r.ejecutivo));
+                  return (
+                    <div
+                      key={`${r.ejecutivo}-${i}`}
+                      className="px-4 py-2.5 flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="w-5 h-5 rounded-full bg-red-100 text-red-800 text-[11px] font-bold flex items-center justify-center shrink-0 tabular-nums">
+                          {i + 1}
+                        </span>
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-slate-900 truncate">
+                            {r.ejecutivo}
+                          </p>
+                          <p className="text-[11px] text-slate-500 truncate">
+                            {regionDisplayName(r.region)} · {r.agencia}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="text-right shrink-0">
+                        <div className="inline-flex items-center gap-1.5">
+                          {ev && <DeltaIndicator delta={ev.normDeltaPp} unit="pp" />}
+                          <p className="text-xs font-bold text-red-700 tabular-nums">
+                            {fmtPct(r.pct_normalidad)}
+                          </p>
+                        </div>
+                        <p className="text-[11px] text-slate-500 tabular-nums">
+                          {fmtNum(r.pagos_recibidos)} / {fmtNum(r.pagos_esperados)}
                         </p>
                       </div>
                     </div>
-                    <div className="text-right shrink-0">
-                      <p className="text-xs font-bold text-red-700 tabular-nums">
-                        {fmtPct(r.pct_normalidad)}
-                      </p>
-                      <p className="text-[11px] text-slate-500 tabular-nums">
-                        {fmtNum(r.pagos_recibidos)} / {fmtNum(r.pagos_esperados)}
-                      </p>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
                 {ranking.worst.length === 0 && (
                   <p className="py-8 text-center text-xs text-slate-500">
                     Sin ejecutivos elegibles.
@@ -1846,17 +2315,49 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
         {/* Sub-tab 3: Tabla detalle */}
         {subTab === 'tabla' && (
           <div>
-            <div className="px-4 py-3 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-              <input
-                type="text"
-                value={tableSearch}
-                onChange={(e) => {
-                  setTableSearch(e.target.value);
-                  setPage(1);
-                }}
-                placeholder="Filtrar en tabla por ejecutivo, región o agencia..."
-                className="w-full sm:w-80 px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
-              />
+            <div className="px-4 py-3 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={tableSearch}
+                  onChange={(e) => {
+                    setTableSearch(e.target.value);
+                    setPage(1);
+                  }}
+                  placeholder="Filtrar en tabla por ejecutivo, región o agencia..."
+                  className="w-full sm:w-72 px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
+                />
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRiskFilter((prev) => (prev === 'risk' ? 'all' : 'risk'));
+                    setPage(1);
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors ${
+                    riskFilter === 'risk'
+                      ? 'bg-red-600 text-white border-red-600'
+                      : 'bg-red-50 text-red-700 border-red-200 hover:bg-red-100'
+                  }`}
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>Solo en foco rojo / riesgo ({riskEval.riskCount})</span>
+                </button>
+
+                {riskFilter !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRiskFilter('all');
+                      setPage(1);
+                    }}
+                    className="px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-100"
+                  >
+                    Ver todos
+                  </button>
+                )}
+              </div>
+
               <span className="text-xs text-slate-500 tabular-nums">
                 {tableRows.length} registros · Pág. {safePage} de {totalPages}
               </span>
@@ -1870,11 +2371,11 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
                       { key: 'ejecutivo' as const, label: 'Ejecutivo', align: 'left' },
                       { key: 'region' as const, label: 'Región', align: 'left' },
                       { key: 'agencia' as const, label: 'Agencia', align: 'left' },
-                      { key: 'pct_normalidad' as const, label: 'Normalidad', align: 'right' },
+                      { key: 'pct_normalidad' as const, label: 'Normalidad (▲/▼)', align: 'right' },
                       { key: 'monto_recibido' as const, label: '$ Recibido', align: 'right' },
                       { key: 'clientes_vigentes' as const, label: 'Clientes', align: 'right' },
                       { key: 'saldo_total' as const, label: 'Saldo Total', align: 'right' },
-                      { key: 'mora_total' as const, label: 'Mora Total', align: 'right' },
+                      { key: 'mora_total' as const, label: 'Mora Total (▲/▼)', align: 'right' },
                       {
                         key: 'monto_colocacion_semanal' as const,
                         label: 'Colocación $',
@@ -1895,43 +2396,72 @@ export const IndicadoresView: React.FC<IndicadoresViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-xs">
-                  {pagedRows.map((r, i) => (
-                    <tr
-                      key={`${personKey(r.ejecutivo)}-${r.agencia}-${i}`}
-                      className="hover:bg-slate-50/80"
-                    >
-                      <td className="py-2.5 px-3 font-semibold text-slate-900">
-                        {r.ejecutivo}
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-600">
-                        {regionDisplayName(r.region)}
-                      </td>
-                      <td className="py-2.5 px-3 text-slate-600">{r.agencia}</td>
-                      <td className="py-2.5 px-3 text-right tabular-nums">
-                        <div className="inline-flex items-center gap-1.5">
-                          <span className="font-semibold text-slate-900">
-                            {fmtPct(r.pct_normalidad)}
-                          </span>
-                          <SemaforoBadge pct={r.pct_normalidad} />
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-3 text-right tabular-nums text-slate-700">
-                        {fmtMoney(r.monto_recibido)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right tabular-nums text-slate-700">
-                        {fmtNum(r.clientes_vigentes)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right tabular-nums text-slate-700">
-                        {fmtMoney(r.saldo_total)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right tabular-nums text-red-600">
-                        {fmtMoney(r.mora_total)}
-                      </td>
-                      <td className="py-2.5 px-3 text-right tabular-nums text-slate-700">
-                        {fmtMoney(r.monto_colocacion_semanal)}
+                  {pagedRows.map((r, i) => {
+                    const ev = riskEval.execMap.get(personKey(r.ejecutivo));
+                    return (
+                      <tr
+                        key={`${personKey(r.ejecutivo)}-${r.agencia}-${i}`}
+                        className={`hover:bg-slate-50/80 ${
+                          ev?.isRisk ? 'bg-red-50/25' : ''
+                        }`}
+                      >
+                        <td className="py-2.5 px-3">
+                          <p className="font-semibold text-slate-900">{r.ejecutivo}</p>
+                          {ev?.isRisk && ev.reasons.length > 0 && (
+                            <p className="text-[11px] font-medium text-red-700 mt-0.5">
+                              {ev.reasons.join(' · ')}
+                            </p>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-600">
+                          {regionDisplayName(r.region)}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-600">{r.agencia}</td>
+                        <td className="py-2.5 px-3 text-right tabular-nums">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            {ev && <DeltaIndicator delta={ev.normDeltaPp} unit="pp" />}
+                            <span className="font-semibold text-slate-900">
+                              {fmtPct(r.pct_normalidad)}
+                            </span>
+                            <SemaforoBadge pct={r.pct_normalidad} />
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-right tabular-nums text-slate-700">
+                          {fmtMoney(r.monto_recibido)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right tabular-nums text-slate-700">
+                          {fmtNum(r.clientes_vigentes)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right tabular-nums text-slate-700">
+                          {fmtMoney(r.saldo_total)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right tabular-nums">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            {ev && (
+                              <DeltaIndicator
+                                delta={ev.moraPctDeltaPp}
+                                unit="pp"
+                                invertColors
+                              />
+                            )}
+                            <span className="text-red-600 font-medium">
+                              {fmtMoney(r.mora_total)}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-right tabular-nums text-slate-700">
+                          {fmtMoney(r.monto_colocacion_semanal)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {pagedRows.length === 0 && (
+                    <tr>
+                      <td colSpan={9} className="py-8 text-center text-xs text-slate-500">
+                        Sin ejecutivos que coincidan con el filtro aplicado.
                       </td>
                     </tr>
-                  ))}
+                  )}
                 </tbody>
               </table>
             </div>
